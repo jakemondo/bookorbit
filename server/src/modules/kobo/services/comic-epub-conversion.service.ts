@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import type { Stats } from 'fs';
 import { lstat, mkdir, mkdtemp, opendir, readFile, realpath, rename, rm, stat } from 'fs/promises';
 import { basename, extname, join } from 'path';
 
@@ -26,6 +27,16 @@ const MAX_WAITING_CONVERSIONS = 32;
 const CACHE_BUDGET_BYTES = 8 * 1024 * 1024 * 1024;
 const CACHE_MAX_ENTRIES = 1000;
 const CACHE_ENTRY_PATTERN = /^[a-f0-9]{64}\.epub$/;
+
+/** stat() that treats an entry removed since it was listed (a finished conversion's temp dir, say) as gone. */
+async function statIfPresent(path: string): Promise<Stats | null> {
+  try {
+    return await stat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
 
 function isPageName(name: string): boolean {
   return !name.endsWith('/') && !name.split(/[\\/]/).some((part) => part.startsWith('.')) && IMAGE_EXTENSIONS.has(extname(name).toLowerCase());
@@ -273,12 +284,14 @@ export class ComicEpubConversionService {
       for await (const entry of await opendir(bookDirectory)) {
         const path = join(bookDirectory, entry.name);
         if (entry.isDirectory() && entry.name.startsWith('.conversion-')) {
-          const info = await stat(path);
-          if (Date.now() - info.mtimeMs > 20 * 60_000) await rm(path, { recursive: true, force: true });
+          // A conversion running alongside this one may remove its temp dir between opendir and stat.
+          const info = await statIfPresent(path);
+          if (info && Date.now() - info.mtimeMs > 20 * 60_000) await rm(path, { recursive: true, force: true });
           continue;
         }
         if (!entry.isFile() || !CACHE_ENTRY_PATTERN.test(entry.name)) continue;
-        const info = await stat(path);
+        const info = await statIfPresent(path);
+        if (!info) continue;
         total += info.size;
         count++;
         if (path === publishingPath || this.leases.has(path) || this.conversions.has(path)) continue;
