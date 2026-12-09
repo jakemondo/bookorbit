@@ -2,6 +2,8 @@ import { BadRequestException, Inject, Injectable, Logger, NotFoundException } fr
 import { ConfigService, type ConfigType } from '@nestjs/config';
 
 import {
+  INVITATION_LIFETIMES_MINUTES,
+  type InvitationLifetimeMinutes,
   Permission,
   withRequiredPermissions,
   RESTRICTIVE_PERMISSIONS,
@@ -78,6 +80,15 @@ export class AppSettingsService {
     return this.repo.listPublic();
   }
 
+  async getInvitationLifetimeMinutes(): Promise<InvitationLifetimeMinutes> {
+    const value = await this.getValue(APP_SETTING_KEYS.INVITATION_LIFETIME_MINUTES);
+    return INVITATION_LIFETIMES_MINUTES.find((minutes) => String(minutes) === value) ?? 15;
+  }
+
+  async setInvitationLifetimeMinutes(minutes: InvitationLifetimeMinutes) {
+    await this.repo.upsert(APP_SETTING_KEYS.INVITATION_LIFETIME_MINUTES, String(minutes));
+  }
+
   async getValue(key: string): Promise<string | null> {
     const row = await this.repo.findByKey(key);
     return row?.value ?? null;
@@ -95,6 +106,9 @@ export class AppSettingsService {
   }
 
   async update(key: string, value: string) {
+    if (key === APP_SETTING_KEYS.INVITATION_LIFETIME_MINUTES) {
+      throw new BadRequestException('Use the invitation lifetime endpoint to update this setting');
+    }
     if (key === APP_SETTING_KEYS.STARTING_PERMISSIONS) {
       throw new BadRequestException('Use the starting permissions endpoint to update this setting');
     }
@@ -249,7 +263,11 @@ export class AppSettingsService {
   }
 
   private clearRuntimeSettingCache(key: string): void {
-    if (key === APP_SETTING_KEYS.CROSS_PLATFORM_PATH_SANITIZATION_ENABLED || API_KEY_MANAGED_SETTING_KEYS.includes(key)) {
+    if (
+      key === APP_SETTING_KEYS.CROSS_PLATFORM_PATH_SANITIZATION_ENABLED ||
+      key === APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS ||
+      API_KEY_MANAGED_SETTING_KEYS.includes(key)
+    ) {
       this.runtimeSettingCache.clearForScope('app-settings');
     }
   }
@@ -432,14 +450,19 @@ export class AppSettingsService {
     };
   }
 
+  /** Read for every book whose metadata is saved, so a scan would otherwise read it once a book. */
   async getMetadataScoreWeights(): Promise<MetadataScoreWeights> {
-    const row = await this.repo.findByKey(APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS);
-    const stored = parseSafe<Partial<MetadataScoreWeights>>(APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS, row?.value, {}, this.logger);
-    return { ...DEFAULT_METADATA_SCORE_WEIGHTS, ...stored };
+    const weights = await this.runtimeSettingCache.get('app-settings', APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS, async () => {
+      const row = await this.repo.findByKey(APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS);
+      const stored = parseSafe<Partial<MetadataScoreWeights>>(APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS, row?.value, {}, this.logger);
+      return { ...DEFAULT_METADATA_SCORE_WEIGHTS, ...stored };
+    });
+    return { ...weights };
   }
 
   async setMetadataScoreWeights(weights: MetadataScoreWeights): Promise<MetadataScoreWeights> {
     await this.repo.upsert(APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS, JSON.stringify(weights));
+    this.clearRuntimeSettingCache(APP_SETTING_KEYS.METADATA_SCORE_WEIGHTS);
     return weights;
   }
 

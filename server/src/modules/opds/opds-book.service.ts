@@ -22,7 +22,8 @@ import {
   userBookStatus,
 } from '../../db/schema';
 import { BookQueryBuilder } from '../book/book-query-builder.service';
-import { isAudioFormat, type ContentFilterRules, type GroupRule, type MetadataSeriesMembership } from '@bookorbit/types';
+import { isAudioFormat, type ContentFilterRules, type GroupRule } from '@bookorbit/types';
+import type { PatternSeriesMembership } from '../../common/utils/pattern-tokens.utils';
 import { rankFileRowsByBook, rankFilesByFormatPriority } from '../../common/utils/primary-file-selection.utils';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import { excludeAudioOnlyBooks } from '../../common/utils/audio-only-book-sql.utils';
@@ -111,12 +112,12 @@ const OPDS_SORT_MAP: Record<Exclude<OpdsSortOrder, LastReadSortOrder>, SQL[]> = 
   ],
   series_asc: [
     sql`${bookMetadata.seriesName} ASC NULLS LAST`,
-    ...seriesIndexOrderBy(bookMetadata.seriesIndex, bookMetadata.seriesUnit, 'ASC'),
+    ...seriesIndexOrderBy(bookMetadata.seriesIndex, bookMetadata.seriesUnit, bookMetadata.seriesVolumeIndex, 'ASC'),
     sql`${books.id} ASC`,
   ],
   series_desc: [
     sql`${bookMetadata.seriesName} DESC NULLS LAST`,
-    ...seriesIndexOrderBy(bookMetadata.seriesIndex, bookMetadata.seriesUnit, 'DESC'),
+    ...seriesIndexOrderBy(bookMetadata.seriesIndex, bookMetadata.seriesUnit, bookMetadata.seriesVolumeIndex, 'DESC'),
     sql`${books.id} ASC`,
   ],
 };
@@ -286,7 +287,7 @@ export interface OpdsManifestBookRow {
   publisher: string | null;
   publishedYear: number | null;
   originalPublishedYear: number | null;
-  seriesMemberships: MetadataSeriesMembership[] | null;
+  seriesMemberships: PatternSeriesMembership[] | null;
   isbn10: string | null;
   isbn13: string | null;
   files: OpdsManifestFileRow[];
@@ -987,7 +988,7 @@ export class OpdsBookService {
   ): Promise<Map<number, { authorNames: string[]; memberStates: CatalogReadBucket[]; previews: OpdsPreviewBookRow[] }>> {
     if (seriesIds.length === 0) return new Map();
     const memberOrder = [
-      ...seriesIndexOrderBy(bookSeriesMemberships.seriesIndex, bookSeriesMemberships.seriesUnit, 'ASC'),
+      ...seriesIndexOrderBy(bookSeriesMemberships.seriesIndex, bookSeriesMemberships.seriesUnit, bookSeriesMemberships.seriesVolumeIndex, 'ASC'),
       sql`${bookMetadata.title} ASC NULLS LAST`,
       sql`${books.id} ASC`,
     ];
@@ -1654,7 +1655,7 @@ export class OpdsBookService {
   private buildContextSeriesOrder(sortOrder: OpdsSortOrder): SQL[] {
     const direction = sortOrder === 'series_desc' ? 'DESC' : 'ASC';
     return [
-      ...seriesIndexOrderBy(bookSeriesMemberships.seriesIndex, bookSeriesMemberships.seriesUnit, direction),
+      ...seriesIndexOrderBy(bookSeriesMemberships.seriesIndex, bookSeriesMemberships.seriesUnit, bookSeriesMemberships.seriesVolumeIndex, direction),
       sql`${bookMetadata.title} ASC NULLS LAST`,
       sql`${books.id} ASC`,
     ];

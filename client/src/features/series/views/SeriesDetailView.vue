@@ -6,7 +6,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ChevronLeft, Pencil } from '@lucide/vue'
 import { toast } from 'vue-sonner'
 
-import type { BookCard, BookDetail, SeriesUnit, SeriesUnitClass } from '@bookorbit/types'
+import type { BookCard, BookDetail, SeriesIndex, SeriesUnit, SeriesUnitClass } from '@bookorbit/types'
 import VirtualBookGrid from '@/features/book/components/VirtualBookGrid.vue'
 import SingleSortControl from '@/features/book/components/sort-filter/SingleSortControl.vue'
 import LibraryMenuButton from '@/components/browse-header/LibraryMenuButton.vue'
@@ -101,6 +101,7 @@ const leadBookError = ref<string | null>(null)
 const leadDescriptionExpanded = ref(false)
 const leadGenresExpanded = ref(false)
 const leadCoverBookIds = ref<number[]>([])
+const leadCoverVersions = ref(new Map<number, string>())
 const failedLeadCovers = ref(new Set<number>())
 const leadCoverRatios = ref(new Map<number, number>())
 const leadBook = ref<{
@@ -108,6 +109,7 @@ const leadBook = ref<{
   title: string | null
   seriesIndex: string | null
   seriesUnit: SeriesUnit | null
+  seriesVolumeIndex: SeriesIndex | null
   publishedYear: number | null
   language: string | null
   rating: number | null
@@ -136,7 +138,12 @@ const unitProgress = computed(() =>
   }),
 )
 const seriesCountLabel = computed(() => seriesUnitCountsLabel(t, unitCounts.value) ?? t('series.card.volumeCount', { count: ownedVolumeCount.value }))
-const hasGaps = computed(() => (seriesInfo.value?.possibleGaps.length ?? 0) > 0 || (seriesInfo.value?.chapterGaps?.length ?? 0) > 0)
+const hasGaps = computed(
+  () =>
+    (seriesInfo.value?.possibleGaps.length ?? 0) > 0 ||
+    (seriesInfo.value?.chapterGaps?.length ?? 0) > 0 ||
+    (seriesInfo.value?.chapterGapPositions?.length ?? 0) > 0,
+)
 const addToCollectionOpen = ref(false)
 const addToCollectionBookId = ref<number | null>(null)
 const leadFallbackStyle = computed(() => {
@@ -169,7 +176,7 @@ const leadMetaItems = computed(() => {
 const leadPositionLabel = computed(() => {
   const lead = leadBook.value
   if (lead?.seriesIndex == null) return null
-  const token = seriesPositionToken(t, lead.seriesIndex, lead.seriesUnit)
+  const token = seriesPositionToken(t, lead.seriesIndex, lead.seriesUnit, lead.seriesVolumeIndex)
   return lead.seriesUnit && lead.title && titleContainsPositionToken(lead.title, token) ? null : token
 })
 
@@ -294,6 +301,10 @@ function handleLeadCoverLoad(bookId: number, ratio: number | null) {
   leadCoverRatios.value = new Map(leadCoverRatios.value).set(bookId, ratio)
 }
 
+function leadCoverSrc(bookId: number): string {
+  return coverUrl(bookId, 'thumbnail', leadCoverVersions.value.get(bookId))
+}
+
 function leadCoverRatioAt(index: number): number | null {
   const bookId = visibleLeadCoverBookIds.value[index]
   return bookId == null ? null : (leadCoverRatios.value.get(bookId) ?? null)
@@ -331,6 +342,7 @@ async function loadLeadBookPreview(preserveCurrent = false) {
     leadBookError.value = null
     loadingLeadBook.value = false
     leadCoverBookIds.value = []
+    leadCoverVersions.value = new Map()
     leadCoverRatios.value = new Map<number, number>()
     return
   }
@@ -340,6 +352,7 @@ async function loadLeadBookPreview(preserveCurrent = false) {
   if (!preserveCurrent) {
     leadBook.value = null
     leadCoverBookIds.value = []
+    leadCoverVersions.value = new Map()
     failedLeadCovers.value = new Set<number>()
     leadCoverRatios.value = new Map<number, number>()
   }
@@ -357,10 +370,9 @@ async function loadLeadBookPreview(preserveCurrent = false) {
     })
 
     if (token !== leadBookRequestToken) return
-    leadCoverBookIds.value = firstPage.items
-      .filter((book) => book.hasCover)
-      .map((book) => book.id)
-      .slice(0, MAX_STACK_VISIBLE)
+    const leadCovers = firstPage.items.filter((book) => book.hasCover).slice(0, MAX_STACK_VISIBLE)
+    leadCoverBookIds.value = leadCovers.map((book) => book.id)
+    leadCoverVersions.value = new Map(leadCovers.map((book) => [book.id, book.coverVersion]))
     const firstBook = firstPage.items[0]
 
     if (!firstBook) {
@@ -373,6 +385,7 @@ async function loadLeadBookPreview(preserveCurrent = false) {
       title: firstBook.title,
       seriesIndex: firstBook.seriesIndex,
       seriesUnit: firstBook.seriesUnit ?? null,
+      seriesVolumeIndex: firstBook.seriesVolumeIndex ?? null,
       publishedYear: firstBook.publishedYear,
       language: firstBook.language,
       rating: firstBook.rating,
@@ -392,6 +405,7 @@ async function loadLeadBookPreview(preserveCurrent = false) {
       title: detail.title ?? firstBook.title,
       seriesIndex: firstBook.seriesIndex,
       seriesUnit: firstBook.seriesUnit ?? null,
+      seriesVolumeIndex: firstBook.seriesVolumeIndex ?? null,
       publishedYear: detail.publishedYear ?? firstBook.publishedYear,
       language: detail.language ?? firstBook.language,
       rating: detail.rating ?? firstBook.rating,
@@ -567,7 +581,7 @@ defineOptions({ name: 'SeriesDetailView' })
                   }"
                 >
                   <BookCoverArtwork
-                    :src="coverUrl(bookId)"
+                    :src="leadCoverSrc(bookId)"
                     :has-cover="true"
                     :title="seriesInfo.name"
                     :seed="`${seriesInfo.name}-${bookId}`"
@@ -628,6 +642,7 @@ defineOptions({ name: 'SeriesDetailView' })
                 v-if="hasGaps"
                 :gaps="seriesInfo.possibleGaps"
                 :chapter-gaps="seriesInfo.chapterGaps"
+                :chapter-gap-positions="seriesInfo.chapterGapPositions"
                 :unit-counts="unitCounts"
                 class="mt-3"
               />

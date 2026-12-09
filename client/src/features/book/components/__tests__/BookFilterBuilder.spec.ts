@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CUSTOM_FIELD_TYPE_OPERATORS, type CustomMetadataFieldSummary, type GroupRule, type Rule } from '@bookorbit/types'
 import { providerShortLabel } from '@/lib/provider-colors'
+import { activateI18nLocale } from '@/i18n'
 import BookFilterBuilder from '../BookFilterBuilder.vue'
 
 vi.mock('@/features/library/composables/useLibraries', () => ({
@@ -137,6 +138,16 @@ describe('BookFilterBuilder', () => {
     expect(lastUpdate(wrapper)).toEqual(group({ type: 'rule', field: 'storyArc', operator: 'includesAny', value: values }))
   })
 
+  it('builds a Narrator rule from the selected names', async () => {
+    const wrapper = mountBuilder()
+    await addField(wrapper, 'narrator')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(rowOperators(rows(wrapper)[0]!)).toEqual(['includesAny', 'includesAll', 'excludesAll', 'isNotEmpty', 'isEmpty'])
+    const values = ['Ray Porter', 'Jeff Hays']
+    wrapper.getComponent({ name: 'FilterListValues' }).vm.$emit('update:modelValue', values)
+    expect(lastUpdate(wrapper)).toEqual(group({ type: 'rule', field: 'narrator', operator: 'includesAny', value: values }))
+  })
+
   it('leaves a row without a value on screen but out of what it sends', async () => {
     const wrapper = mountBuilder({ modelValue: group(dune) })
 
@@ -185,6 +196,7 @@ describe('BookFilterBuilder', () => {
   })
 
   it('shows list values as chips and a scalar value as one chip', () => {
+    activateI18nLocale('en')
     const wrapper = mountBuilder({
       modelValue: group(
         { ...unread, value: ['unread', 'reading', 'read', 'abandoned', 'skimmed'] },
@@ -196,7 +208,7 @@ describe('BookFilterBuilder', () => {
     expect(list!.findAll('[data-testid="filter-builder-value"] > span').map((chip) => chip.text())).toEqual([
       'Unread',
       'Reading',
-      'Read',
+      'Finished',
       'Abandoned',
       '+1',
     ])

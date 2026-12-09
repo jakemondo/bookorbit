@@ -51,14 +51,15 @@ export class AnnotationExportService {
 
   private toMarkdown(rows: HubAnnotationRow[]): string {
     const lines: string[] = ['# Annotations', ''];
-    let currentBook: string | null = null;
+    let currentBookId: number | null = null;
     let currentChapter: string | null = null;
     for (const row of rows) {
-      const book = row.bookTitle ?? 'Unknown book';
-      if (book !== currentBook) {
-        currentBook = book;
+      if (row.bookId !== currentBookId) {
+        currentBookId = row.bookId;
         currentChapter = null;
-        lines.push(`## ${book}`, '');
+        lines.push(`## ${row.bookTitle ?? 'Unknown book'}`, '');
+        const author = row.author?.replace(/\s+/g, ' ').trim();
+        if (author) lines.push(`*by ${author.replace(/[\\`*_[\]<>~&]/g, '\\$&')}*`, '');
       }
       const chapter = row.chapterTitle ?? null;
       if (chapter !== currentChapter) {
@@ -77,7 +78,22 @@ export class AnnotationExportService {
   }
 
   private toCsv(rows: HubAnnotationRow[]): string {
-    const header = ['book', 'chapter', 'text', 'note', 'color', 'style', 'origin', 'page', 'cfi', 'xpointer', 'highlightedAt', 'createdAt'];
+    const header = [
+      'book',
+      'chapter',
+      'text',
+      'note',
+      'color',
+      'style',
+      'origin',
+      'page',
+      'cfi',
+      'xpointer',
+      'highlightedAt',
+      'createdAt',
+      'author',
+      'isbn',
+    ];
     const escape = (value: string | null): string => {
       const raw = value ?? '';
       return /[",\n\r]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw;
@@ -98,6 +114,8 @@ export class AnnotationExportService {
           escape(row.xpointer),
           escape(this.highlightedAt(row).toISOString()),
           escape(row.createdAt.toISOString()),
+          escape(row.author),
+          escape(row.isbn),
         ].join(','),
       );
     }
@@ -110,6 +128,7 @@ export class AnnotationExportService {
         id: row.id,
         bookId: row.bookId,
         bookTitle: row.bookTitle,
+        author: row.author,
         chapterTitle: row.chapterTitle,
         text: row.text,
         note: row.note,
@@ -121,6 +140,7 @@ export class AnnotationExportService {
         xpointer: row.xpointer,
         highlightedAt: this.highlightedAt(row).toISOString(),
         createdAt: row.createdAt.toISOString(),
+        isbn: row.isbn,
       })),
       null,
       2,

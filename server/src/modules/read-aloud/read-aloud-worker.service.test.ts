@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { Logger } from '@nestjs/common';
 import type { ReadAloudWorkerEvent, ReadAloudWorkerJob } from '@bookorbit/types';
 
@@ -65,7 +69,9 @@ function setup() {
   };
   const publisher = {
     withHeartbeat: vi.fn().mockImplementation((_id: string, fn: () => Promise<unknown>) => fn()),
-    validate: vi.fn().mockResolvedValue({ report: REPORT_TOTALS, coverage: COVERAGE, warnings: [], requiresReview: false, outputBytes: 10 }),
+    validate: vi
+      .fn()
+      .mockResolvedValue({ report: REPORT_TOTALS, coverage: COVERAGE, warnings: [], requiresReview: false, outputBytes: 10, sourceTracks: null }),
     publish: vi.fn().mockResolvedValue(555),
   };
   const workspace = { ensure: vi.fn().mockResolvedValue(undefined), remove: vi.fn().mockResolvedValue(undefined) };
@@ -122,7 +128,7 @@ describe('ReadAloudWorkerService', () => {
       expect.objectContaining({ stage: 'generating_emissions', stageDetail: { current: 2, total: 5, unit: 'track' } }),
     );
     expect(t.publisher.publish).toHaveBeenCalled();
-    expect(t.jobs.complete).toHaveBeenCalledWith(JOB_ID, 555, REPORT_TOTALS, [], COVERAGE);
+    expect(t.jobs.complete).toHaveBeenCalledWith(JOB_ID, 555, REPORT_TOTALS, [], COVERAGE, null);
     expect(t.workspace.remove).toHaveBeenCalledWith(JOB_ID);
     expect(t.notifier.notify).toHaveBeenCalledWith(expect.objectContaining({ status: 'completed' }), 'ready');
   });
@@ -157,6 +163,7 @@ describe('ReadAloudWorkerService', () => {
       warnings: ['unmatched_text'],
       requiresReview: true,
       outputBytes: 10,
+      sourceTracks: null,
     });
     await drive(t.run());
 
@@ -175,13 +182,14 @@ describe('ReadAloudWorkerService', () => {
       warnings: ['unmatched_text'],
       requiresReview: true,
       outputBytes: 10,
+      sourceTracks: null,
     });
     const approved = jobRow({ status: 'processing', stage: 'preparing_audio', attemptCount: 1, publishApproved: true });
     await drive((t.service as unknown as { process(job: unknown, device: string): Promise<void> }).process(approved, 'cpu'));
 
     expect(t.jobs.markAwaitingReview).not.toHaveBeenCalled();
     expect(t.publisher.publish).toHaveBeenCalled();
-    expect(t.jobs.complete).toHaveBeenCalledWith(JOB_ID, 555, REPORT_TOTALS, ['unmatched_text'], COVERAGE);
+    expect(t.jobs.complete).toHaveBeenCalledWith(JOB_ID, 555, REPORT_TOTALS, ['unmatched_text'], COVERAGE, null);
     expect(t.notifier.notify).not.toHaveBeenCalledWith(expect.anything(), 'needs_review');
   });
 
@@ -297,6 +305,57 @@ describe('ReadAloudWorkerService', () => {
     },
   );
 
+  describe('when the worker reports a source as missing', () => {
+    let library: string;
+
+    beforeEach(async () => {
+      library = await mkdtemp(join(tmpdir(), 'read-aloud-sources-'));
+      await writeFile(join(library, 'novel.epub'), 'epub');
+      await writeFile(join(library, '01.mp3'), 'audio');
+    });
+
+    afterEach(async () => {
+      await rm(library, { recursive: true, force: true });
+    });
+
+    function useSources(t: ReturnType<typeof setup>, audio = '01.mp3') {
+      t.readAloud.resolveProcessingContext.mockResolvedValue({
+        user: OWNER,
+        request: { jobId: JOB_ID, epubPath: join(library, 'novel.epub'), audioPaths: [join(library, audio)] },
+      });
+    }
+
+    it('blames the library mount when the server can still see every source', async () => {
+      const t = setup();
+      useSources(t);
+      t.worker.start.mockRejectedValue(new WorkerRejectedError('source_missing', 'The EPUB does not exist'));
+      await drive(t.run());
+
+      expect(t.jobs.fail).toHaveBeenCalledWith(JOB_ID, 'library_not_mounted', 'The EPUB does not exist', expect.any(Date));
+      expect(t.activity.record).toHaveBeenCalledWith(JOB_ID, 'error', null, 'library_not_mounted');
+      expect(t.workspace.remove).not.toHaveBeenCalled();
+    });
+
+    it('does the same when the library drops while the job runs, and keeps the work', async () => {
+      const t = setup();
+      useSources(t);
+      t.worker.start.mockResolvedValue(workerJob({ status: 'failed', errorCode: 'source_missing', error: 'The audio file 1 does not exist' }));
+      await drive(t.run());
+
+      expect(t.jobs.fail).toHaveBeenCalledWith(JOB_ID, 'library_not_mounted', 'The audio file 1 does not exist', expect.any(Date));
+      expect(t.workspace.remove).not.toHaveBeenCalled();
+    });
+
+    it('still reports a missing file when the server cannot see it either', async () => {
+      const t = setup();
+      useSources(t, 'gone.mp3');
+      t.worker.start.mockRejectedValue(new WorkerRejectedError('source_missing', 'The audio file 1 does not exist'));
+      await drive(t.run());
+
+      expect(t.jobs.fail).toHaveBeenCalledWith(JOB_ID, 'source_missing', 'The audio file 1 does not exist', expect.any(Date));
+    });
+  });
+
   it('stops the worker when the user cancels mid-run', async () => {
     const t = setup();
     t.worker.status.mockResolvedValue(workerJob());
@@ -354,7 +413,14 @@ describe('ReadAloudWorkerService', () => {
       t.worker.status.mockResolvedValueOnce(workerJob({ status: 'completed', stage: 'validating', progress: 100 }));
       t.publisher.validate.mockImplementation(() => {
         cancelled = true;
-        return Promise.resolve({ report: REPORT_TOTALS, coverage: COVERAGE, warnings: [], requiresReview: false, outputBytes: 10 });
+        return Promise.resolve({
+          report: REPORT_TOTALS,
+          coverage: COVERAGE,
+          warnings: [],
+          requiresReview: false,
+          outputBytes: 10,
+          sourceTracks: null,
+        });
       });
       t.jobs.isCancellationRequested.mockImplementation(() => Promise.resolve(cancelled));
       t.jobs.beginPublishing.mockImplementation(() => Promise.resolve(cancelled ? null : jobRow({ status: 'processing', stage: 'publishing' })));

@@ -3,9 +3,11 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ServerFeature, StoryGuideStatus, StoryGuidesAppInfo } from '@bookorbit/types'
 import type * as StoryGuideApi from '../api/story-guide.api'
+import type * as FilesApi from '../api/story-guide-files.api'
 import type { StoryGuideWatcher } from '../lib/story-guide-socket'
 
 const mocks = vi.hoisted(() => ({
+  demo: false,
   permissions: new Set<string>(),
   features: [] as string[],
   storyGuides: null as StoryGuidesAppInfo | null,
@@ -14,7 +16,14 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/features/auth/composables/usePermissions', () => ({
-  usePermissions: () => ({ hasPermission: (name: string) => mocks.permissions.has(name) }),
+  usePermissions: () => ({
+    hasPermission: (name: string) => mocks.permissions.has(name),
+    isDemoRestrictedAccount: {
+      get value() {
+        return mocks.demo
+      },
+    },
+  }),
 }))
 
 vi.mock('@/features/settings/composables/useAppInfo', async () => {
@@ -53,8 +62,11 @@ vi.mock('../api/story-guide.api', () => ({
   deleteStoryGuide: vi.fn<typeof StoryGuideApi.deleteStoryGuide>(),
 }))
 
+vi.mock('../api/story-guide-files.api', () => ({ restoreStoryGuide: vi.fn<typeof FilesApi.restoreStoryGuide>() }))
+
 import { ApiError } from '@/lib/api-json'
 import * as storyGuideApi from '../api/story-guide.api'
+import { restoreStoryGuide } from '../api/story-guide-files.api'
 import { useStoryGuideStatus } from './useStoryGuideStatus'
 
 const getStatus = vi.mocked(storyGuideApi.getStoryGuideStatus)
@@ -105,6 +117,7 @@ describe('useStoryGuideStatus', () => {
     vi.useFakeTimers()
     vi.clearAllMocks()
     mocks.permissions = new Set(['library_generate_story_guide'])
+    mocks.demo = false
     mocks.features = ['story-guides']
     mocks.storyGuides = { building: true, served: true }
     mocks.ensureAppInfo.mockResolvedValue()
@@ -117,13 +130,34 @@ describe('useStoryGuideStatus', () => {
     vi.useRealTimers()
   })
 
-  it('asks nothing for someone who cannot build story guides', async () => {
+  it('asks for someone who cannot build story guides, and gives them the view of a reader and no menu', async () => {
     mocks.permissions = new Set()
+    const guide = { ...GUIDE, counts: { people: 29, places: 24, terms: 16, ties: 31, summaries: 14 } }
+    getStatus.mockResolvedValue(fresh(status({ canManage: false, build: { allowed: false }, estimate: undefined, guide })))
     const { api } = mountStatus()
     await flushPromises()
-    expect(mocks.ensureAppInfo).not.toHaveBeenCalled()
-    expect(getStatus).not.toHaveBeenCalled()
+    expect(mocks.ensureAppInfo).toHaveBeenCalledOnce()
+    expect(getStatus).toHaveBeenCalledWith(7, null, null)
     expect(api().presentation.value.menu).toEqual([])
+    expect(api().reader.value).toEqual({ kind: 'ready', counts: guide.counts, coverage: 1 })
+  })
+
+  it('gives someone who can build guides the presentation and no reader view', async () => {
+    getStatus.mockResolvedValue(fresh(status({ guide: GUIDE })))
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(api().reader.value).toBeNull()
+    expect(api().presentation.value.menu).toContain('rebuild')
+  })
+
+  it('asks a reader nothing of a server with no guides, even one that could build them', async () => {
+    mocks.permissions = new Set()
+    mocks.storyGuides = { building: true, served: false }
+    mocks.features = ['story-guides', 'story-guide-files']
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(getStatus).not.toHaveBeenCalled()
+    expect(api().answered.value).toBe(true)
   })
 
   it('asks nothing of a server that does not advertise story guides', async () => {
@@ -155,12 +189,81 @@ describe('useStoryGuideStatus', () => {
     expect(api().presentation.value.menu).toEqual(['build'])
   })
 
+  it('asks a server that takes guides from files, even one that neither builds nor has any', async () => {
+    mocks.storyGuides = { building: false, served: false }
+    mocks.features = ['story-guides', 'story-guide-files']
+    getStatus.mockResolvedValue(fresh(status({ build: { allowed: false, reason: 'off' }, estimate: undefined })))
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(api().presentation.value).toMatchObject({ rows: [{ kind: 'importCard' }], menu: ['import'] })
+    mocks.demo = true
+    getStatus.mockClear()
+    mountStatus(ref(8))
+    await flushPromises()
+    expect(getStatus).not.toHaveBeenCalled()
+  })
+
+  it('polls while an imported guide is being checked', async () => {
+    mocks.features = ['story-guides', 'story-guide-files']
+    const pendingImport = { id: 4, status: 'checking', fileName: 'a.storyguide' } as const
+    getStatus.mockResolvedValueOnce(fresh(status({ pendingImport }))).mockResolvedValue(fresh(status({ guide: GUIDE }), '"e2"'))
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(api().presentation.value.rows).toMatchObject([{ kind: 'pendingImport', checking: true }])
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(api().status.value?.guide).toEqual(GUIDE)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(getStatus).toHaveBeenCalledTimes(2)
+  })
+
+  it('puts back the guide the status names', async () => {
+    mocks.features = ['story-guides', 'story-guide-files']
+    const previous = { tag: 'b'.repeat(64), imported: false, builtAt: '2026-08-14T12:00:00.000Z', until: '2027-01-01T10:00:00.000Z' }
+    getStatus.mockResolvedValue(fresh(status({ guide: GUIDE, previous })))
+    vi.mocked(restoreStoryGuide).mockResolvedValue(status({ guide: GUIDE }))
+    const { api } = mountStatus()
+    await flushPromises()
+    await api().perform('restore')
+    expect(restoreStoryGuide).toHaveBeenCalledExactlyOnceWith(7, 812, previous.tag)
+    expect(api().presentation.value.rows).toEqual([])
+    await api().perform('restore')
+    expect(restoreStoryGuide).toHaveBeenCalledOnce()
+  })
+
   it('shows nothing when the status route is missing', async () => {
     getStatus.mockResolvedValue({ kind: 'missing' })
     const { api } = mountStatus()
     await flushPromises()
     expect(api().status.value).toBeNull()
-    expect(api().presentation.value).toEqual({ rows: [], menu: [], builtNote: null })
+    expect(api().presentation.value).toEqual({ rows: [], menu: [], builtNote: null, canPublish: false })
+  })
+
+  it('is answered only once the first ask has come back, whatever it said', async () => {
+    let answer!: (value: Awaited<ReturnType<typeof storyGuideApi.getStoryGuideStatus>>) => void
+    getStatus.mockReturnValue(new Promise((resolve) => (answer = resolve)))
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(api().answered.value).toBe(false)
+
+    answer({ kind: 'missing' })
+    await flushPromises()
+    expect(api().answered.value).toBe(true)
+    expect(api().status.value).toBeNull()
+  })
+
+  it('is answered at once when there is nothing to ask', async () => {
+    mocks.permissions = new Set()
+    mocks.storyGuides = { building: true, served: false }
+    const { api } = mountStatus()
+    await flushPromises()
+    expect(api().answered.value).toBe(true)
+
+    mocks.permissions = new Set(['library_generate_story_guide'])
+    mocks.storyGuides = { building: false, served: false }
+    const second = mountStatus()
+    await flushPromises()
+    expect(second.api().answered.value).toBe(true)
+    expect(getStatus).not.toHaveBeenCalled()
   })
 
   it('does not poll a book with nothing building', async () => {
@@ -233,11 +336,15 @@ describe('useStoryGuideStatus', () => {
     expect(socket.unwatched).toEqual([7, 8])
   })
 
-  it('does not watch for someone who cannot build story guides', async () => {
+  it('watches for someone who cannot build story guides too, so a guide appears on their page when it is done', async () => {
     mocks.permissions = new Set()
-    mountStatus()
+    getStatus.mockResolvedValue(
+      fresh(status({ canManage: false, build: { allowed: false }, estimate: undefined, job: { kind: 'build', state: 'running' } })),
+    )
+    const { api } = mountStatus()
     await flushPromises()
-    expect(socket.watchers.size).toBe(0)
+    expect(socket.watchers.has(7)).toBe(true)
+    expect(api().reader.value).toEqual({ kind: 'building' })
   })
 
   it('asks at once when the socket says the book changed, and shows the answer', async () => {
@@ -447,11 +554,11 @@ describe('useStoryGuideStatus', () => {
     const { api } = mountStatus()
     await flushPromises()
     await api().perform('delete')
-    expect(storyGuideApi.deleteStoryGuide).toHaveBeenLastCalledWith(7, 812, 'keep')
+    expect(storyGuideApi.deleteStoryGuide).toHaveBeenLastCalledWith(7, 812, 'keep', 'all')
     getStatus.mockResolvedValue(fresh(status({ guide: GUIDE })))
     await api().reload()
     await api().perform('delete', 'delete')
-    expect(storyGuideApi.deleteStoryGuide).toHaveBeenLastCalledWith(7, 812, 'delete')
+    expect(storyGuideApi.deleteStoryGuide).toHaveBeenLastCalledWith(7, 812, 'delete', 'all')
     expect(api().presentation.value.menu).toEqual(['build'])
   })
 
@@ -486,7 +593,7 @@ describe('useStoryGuideStatus', () => {
     await api().perform('delete')
     expect(mocks.toastError).toHaveBeenCalledWith("Couldn't delete the story guide.")
     expect(getStatus).toHaveBeenCalledTimes(2)
-    expect(api().presentation.value).toEqual({ rows: [], menu: [], builtNote: null })
+    expect(api().presentation.value).toEqual({ rows: [], menu: [], builtNote: null, canPublish: false })
     expect(api().pending.value).toBeNull()
   })
 

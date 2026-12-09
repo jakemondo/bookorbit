@@ -445,6 +445,52 @@ describe('Users admin lifecycle (e2e)', { timeout: 180_000 }, () => {
       expectError(response, 409, 'Username already taken');
     });
 
+    it.each(['/api/v1/users', '/api/v1/users/shared'])('rejects a case-only duplicate username on %s', async (url) => {
+      const response = await ctx.app.inject({
+        method: 'POST',
+        url,
+        headers: authHeader(ctx.adminToken),
+        payload: {
+          username: regularA.username.toUpperCase(),
+          name: 'Duplicate Username User',
+          email: `dup-username-${randomUUID()}@example.com`,
+        },
+      });
+      expectError(response, 409, 'Username already taken');
+    });
+
+    it('creates one account when concurrent admin requests use case variants of the same username', async () => {
+      const username = `User-${randomUUID()}`;
+      const create = (candidate: string) =>
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/users',
+          headers: authHeader(manageUsersAdmin.accessToken),
+          payload: { username: candidate, name: 'New User', email: `new-user-${randomUUID()}@example.com` },
+        });
+
+      const responses = await Promise.all([create(username), create(username.toLowerCase())]);
+
+      expect(responses.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+      expectError(
+        responses.find((response) => response.statusCode === 409)!,
+        409,
+        'Username already taken',
+      );
+    });
+
+    it('reports an email conflict when the email unique index rejects an admin create', async () => {
+      const email = `existing-user-${randomUUID()}@example.com`;
+      await createUserAndLogin(ctx, { email });
+      const response = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/users',
+        headers: authHeader(manageUsersAdmin.accessToken),
+        payload: { username: `User-${randomUUID()}`, name: 'New User', email: email.toUpperCase() },
+      });
+      expectError(response, 409, 'Email already in use');
+    });
+
     it('returns 401 for unauthenticated requests to admin routes', async () => {
       const cases: Array<{
         method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
@@ -841,6 +887,63 @@ describe('Users admin lifecycle (e2e)', { timeout: 180_000 }, () => {
   });
 
   describe('password reset and default-password behavior', () => {
+    it('applies changes only to newly issued invitations and keeps recovery links short', async () => {
+      const url = '/api/v1/app-settings/invitation-lifetime';
+      const headers = authHeader(manageUsersAdmin.accessToken);
+      const setLifetime = (minutes: number) => ctx.app.inject({ method: 'PUT', url, headers, payload: { minutes } });
+      const original = await ctx.app.inject({ method: 'GET', url, headers });
+      expect(original.json()).toEqual({ minutes: 15 });
+      expect((await ctx.app.inject({ method: 'PUT', url, headers: authHeader(regularA.accessToken), payload: { minutes: 1440 } })).statusCode).toBe(
+        403,
+      );
+      expect((await setLifetime(16)).statusCode).toBe(400);
+      try {
+        expect((await setLifetime(1440)).json()).toEqual({ minutes: 1440 });
+        expect(
+          (
+            await ctx.app.inject({
+              method: 'PATCH',
+              url: '/api/v1/app-settings/invitation_lifetime_minutes',
+              headers: authHeader(ctx.adminToken),
+              payload: { value: '999999' },
+            })
+          ).statusCode,
+        ).toBe(400);
+        const username = 'invite-' + randomUUID().slice(0, 8);
+        const create = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/users',
+          headers,
+          payload: { username, name: 'Invited reader', email: username + '@example.org' },
+        });
+        expect(create.statusCode).toBe(201);
+        const { id, resetLinkExpiresAt } = create.json();
+        const issue = () => ctx.app.inject({ method: 'POST', url: '/api/v1/users/' + id + '/reset-password', headers });
+        const rows = () => ctx.db.query.passwordResetTokens.findMany({ where: eq(schema.passwordResetTokens.userId, id) });
+        const expectLifetime = (expiresAt: string, minutes: number) => {
+          expect(Math.abs(Date.parse(expiresAt) - Date.now() - minutes * 60_000)).toBeLessThan(10_000);
+        };
+        expectLifetime(resetLinkExpiresAt, 1440);
+        expect((await setLifetime(10080)).statusCode).toBe(200);
+        expect((await rows())[0].expiresAt.toISOString()).toBe(resetLinkExpiresAt);
+        const reissue = await issue();
+        expect(reissue.statusCode).toBe(201);
+        expectLifetime(reissue.json().resetLinkExpiresAt, 10080);
+        expect((await rows()).filter((row) => !row.usedAt).map((row) => row.expiresAt.toISOString())).toEqual([reissue.json().resetLinkExpiresAt]);
+        const consume = () =>
+          ctx.app.inject({
+            method: 'POST',
+            url: '/api/v1/auth/reset-password',
+            payload: { token: parseTokenFromResetUrl(reissue.json().resetUrl), newPassword: 'InitialPass123' },
+          });
+        const results = await Promise.all([consume(), consume()]);
+        expect(results.map((result) => result.statusCode).sort()).toEqual([204, 400]);
+        expectLifetime((await issue()).json().resetLinkExpiresAt, 15);
+      } finally {
+        expect((await setLifetime(original.json().minutes)).statusCode).toBe(200);
+      }
+    });
+
     it('enforces admin reset lifecycle with consumable tokens and OIDC rejection', async () => {
       const username = `reset-local-${randomUUID().slice(0, 8)}`;
       const createUserResponse = await ctx.app.inject({

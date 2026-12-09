@@ -15,6 +15,7 @@ import type {
   MetadataCacheUsage,
 } from '@bookorbit/types';
 import { assembleBookCards, assembleCollapsedBookCards } from '../book/utils/assemble-book-cards';
+import { BookChangesService } from '../../common/book-changes/book-changes.service';
 import { MAX_OFFSET_ROWS, isOffsetWithinLimit } from '../../common/constants/pagination.constants';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { normalizeMetadataText } from '../../common/utils/metadata-text-normalize.utils';
@@ -128,6 +129,7 @@ export class AuthorsService {
     private readonly enrichmentOrchestrator: AuthorEnrichmentOrchestratorService,
     private readonly metadataScoreService: MetadataScoreService,
     private readonly coverStore: BookCoverStore,
+    private readonly bookChanges: BookChangesService,
   ) {}
 
   private assertPaginationWindow(page: number, size: number): void {
@@ -158,9 +160,14 @@ export class AuthorsService {
     });
 
     const mapped = page.items.map((item) => this.mapAuthorSummary(item));
+    const versions = await this.coverStore.versionsFor(mapped.flatMap((item) => (item.coverBookId ? [item.coverBookId] : [])));
+    const versioned = mapped.map((item) => {
+      const coverVersion = item.coverBookId ? versions.get(item.coverBookId) : undefined;
+      return coverVersion === undefined ? item : { ...item, coverVersion };
+    });
     return {
       ...page,
-      items: await this.withAuthorImageUrls(mapped),
+      items: await this.withAuthorImageUrls(versioned),
     };
   }
 
@@ -256,6 +263,7 @@ export class AuthorsService {
       cardData.seriesMembershipRows,
     );
     await this.coverStore.enrichCardFaces(items);
+    await this.bookReadService.attachCardGuides(items);
     items.sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
 
     return { items, total: page.total, bookTotal: page.total, page: page.page, size: page.size };
@@ -301,9 +309,17 @@ export class AuthorsService {
       collapsed.seriesMembershipRows,
     );
     await this.coverStore.enrichCardFaces(items);
+    await this.bookReadService.attachCardGuides(items);
     if (dto.collapseLinked === true) await this.attachCardLinks(user, items);
 
-    return { items, total: collapsed.total, bookTotal: collapsed.bookTotal, page, size };
+    return {
+      items,
+      total: collapsed.total,
+      bookTotal: collapsed.bookTotal,
+      ...(dto.collapseLinked === true ? { workTotal: collapsed.workTotal } : {}),
+      page,
+      size,
+    };
   }
 
   /**
@@ -337,8 +353,9 @@ export class AuthorsService {
       folded.seriesMembershipRows,
     );
     await this.coverStore.enrichCardFaces(items);
+    await this.bookReadService.attachCardGuides(items);
     await this.attachCardLinks(user, items);
-    return { items, total: folded.total, bookTotal: folded.bookTotal, page, size };
+    return { items, total: folded.total, bookTotal: folded.bookTotal, workTotal: folded.total, page, size };
   }
 
   private async attachCardLinks(user: RequestUser, cards: BookCard[]): Promise<void> {
@@ -475,6 +492,7 @@ export class AuthorsService {
 
       const updated = await this.authorsRepo.updateAuthorById(authorId, values);
       if (!updated) throw new NotFoundException('Author not found');
+      if (values.name !== undefined || values.gender !== undefined) this.bookChanges.notify({ everyone: true });
       if (values.name !== undefined) {
         await this.enrichmentOrchestrator.schedule(authorId, AUTHOR_ENRICHMENT_REASONS.AUTHOR_RENAME);
       }
@@ -783,8 +801,7 @@ export class AuthorsService {
   }
 
   private async resolveLibraryIds(user: RequestUser, scopedLibraryId?: number): Promise<number[]> {
-    const libraries = await this.libraryService.findAll(user);
-    const accessibleIds = libraries.map((library) => library.id);
+    const accessibleIds = await this.libraryService.findAccessibleLibraryIds(user);
 
     if (!scopedLibraryId) return accessibleIds;
     return accessibleIds.includes(scopedLibraryId) ? [scopedLibraryId] : [];
