@@ -296,8 +296,8 @@ jobs:
           set -euo pipefail
           echo "Checking CI status for commit ${COMMIT_SHA}..."
           success_count=$(gh api --paginate \
-            "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&status=completed&event=push&branch=main" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' \
+            "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event == "push" and .head_branch == "main" and .conclusion == "success")] | length' \
             | awk '{sum += $1} END {print sum}')
           if [[ "${success_count:-0}" -lt 1 ]]; then
             echo "::error::No successful CI run found for commit ${COMMIT_SHA}. Refusing to release."
